@@ -18,6 +18,9 @@ from release import APPROVER, NODE, NPM, REGISTRY, WORKFLOW, StopRelease, digest
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT = SCRIPT_DIR
 ACTOR_ID = 37808788
+OWNER_PACKAGE = "@xpell/vibe"
+OWNER_POSITION = 5
+ARCHIVE_FIELDS = ("package", "version", "filename", "bytes", "sha256", "sha512", "integrity")
 RECOVERY_ERRORS = (StopRelease, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError)
 
 
@@ -74,7 +77,7 @@ def invariant(manifest_path):
         require(entry["package"] == row["package"] == worker["package"] and
                 entry["repo"] == worker["repository"] and set(entry["runtimeSDKDependencies"]) <= seen,
                 "package order or dependency closure differs from approval")
-        require(all(entry[k]==row[k] for k in ("version","filename","bytes","sha256","sha512","integrity")),
+        require(all(entry[k]==row[k] for k in ARCHIVE_FIELDS),
                 "index digests differ from the manifest")
         expected_tags = next(x["distTags"] for x in manifest["registryBaseline"] if x["name"]==row["package"])
         require(row["distTags"] == expected_tags, "index dist-tags differ from the manifest")
@@ -84,6 +87,7 @@ def invariant(manifest_path):
         binding.append({"package":row["package"],"packedRepository":actual,"workflowRepository":entry["repo"],
                         "matches":actual==entry["repo"]})
         seen.add(row["package"])
+    owner_position(config, index)
     return config, manifest, index, binding
 
 
@@ -220,21 +224,54 @@ def prefix_check(index, manifest, evidence, through, observed):
     return {"packages":len(expected),"verifiedFiles":count,"lockSHA256":digest((consumer/"package-lock.json").read_bytes())}
 
 
-def activate(config, manifest, index, binding, approval):
-    require(all(row["matches"] for row in binding), "canonical GitHub repository mismatch; dispatch forbidden")
-    require(approval["manifestSHA256"] == config["manifestSHA256"] and approval["owner"] == APPROVER and
-            re.fullmatch(r"[0-9a-f]{40}", approval["vaultCommit"]) and
-            re.fullmatch(r"[0-9a-f]{32}", approval["activationId"]) and
-            0 < approval["deadlineEpoch"]-time.time() <= 3600, "bounded owner activation is missing or stale")
+def owner_position(config, index):
+    methods = [worker.get("method", "github_actions") for worker in config["workers"]]
+    require(all(method in ("github_actions", "owner_attended") for method in methods),
+            "unknown release method")
+    owner_steps = [position for position, method in enumerate(methods) if method == "owner_attended"]
+    if not owner_steps:
+        return None
+    require(owner_steps == [OWNER_POSITION] and len(methods) == 12 and
+            index["archives"][OWNER_POSITION]["package"] == OWNER_PACKAGE,
+            "the owner-attended method belongs only to XVibe at position six of the twelve-package cohort")
+    return OWNER_POSITION
+
+
+def verify_owner_runtime():
     account = gh("user")
     require((account["login"], account["id"]) == (APPROVER, ACTOR_ID), "GitHub CLI identity does not match the approved owner")
     require(subprocess.check_output(["node","--version"],text=True).strip() == NODE and
             subprocess.check_output(["npm","--version"],text=True).strip() == NPM, "wrong Node or npm toolchain")
-    journal = ROOT/"journals"/config["manifestSHA256"]
-    require(not journal.exists(), "release journal already exists; no redispatch is permitted")
+
+
+def bounded_approval(config, approval):
+    require(approval["manifestSHA256"] == config["manifestSHA256"] and approval["owner"] == APPROVER and
+            type(approval["deadlineEpoch"]) is int and
+            0 < approval["deadlineEpoch"]-time.time() <= 3600, "bounded owner activation is missing or stale")
+
+
+def activation_approval(config, index, approval):
+    bounded_approval(config, approval)
+    require(re.fullmatch(r"[0-9a-f]{40}", approval["vaultCommit"]) and
+            re.fullmatch(r"[0-9a-f]{32}", approval["activationId"]), "invalid vault commit or activation ID")
+    manual = owner_position(config, index)
+    require(approval.get("ownerStep") == (OWNER_PACKAGE if manual is not None else None),
+            "owner approval does not match the reviewed release methods")
+    if manual is not None:
+        require(approval["indexSHA256"] == config["indexSHA256"], "owner approval does not match the custody index")
+
+
+def preflight_workers(config, index, approval, start=0):
+    manual = owner_position(config, index)
     identities = {}
-    for worker,row in zip(config["workers"],index["archives"],strict=True):
+    for position in range(start, len(config["workers"])):
+        worker, row = config["workers"][position], index["archives"][position]
+        packument(row,index["auditTag"],"vacant")
+        if position == manual:
+            continue
         repo = worker["repository"]
+        head = approval["workflowHeads"][repo]
+        require(re.fullmatch(r"[0-9a-f]{40}", head), "invalid approved workflow head")
         repository = gh(f"repos/{repo}")
         workflow = gh(f"repos/{repo}/actions/workflows/{Path(WORKFLOW).name}")
         require(repository["full_name"] == repo and repository["default_branch"] == "main" and
@@ -243,21 +280,39 @@ def activate(config, manifest, index, binding, approval):
                 f"{repo} does not have the approved active owning workflow")
         identities[repo] = (repository["id"],workflow["id"])
         main = gh(f"repos/{repo}/branches/main")
-        require(main["protected"] and main["commit"]["sha"] == approval["workflowHeads"][repo],
+        require(main["protected"] and main["commit"]["sha"] == head,
                 f"{repo} main is not protected at its approved workflow commit")
-        packument(row,index["auditTag"],"vacant")
+    return identities
+
+
+def activate(config, manifest, index, binding, approval):
+    require(all(row["matches"] for row in binding), "canonical GitHub repository mismatch; dispatch forbidden")
+    activation_approval(config, index, approval)
+    verify_owner_runtime()
+    journal = ROOT/"journals"/config["manifestSHA256"]
+    require(not journal.exists(), "release journal already exists; no redispatch is permitted")
+    identities = preflight_workers(config, index, approval)
     journal.mkdir(mode=0o700,parents=True,exist_ok=False)
     sync_directory(journal.parent.parent)
     sync_directory(journal.parent)
     with journal_lock(journal):
-        publish_cohort(config,manifest,index,approval,journal,identities)
+        return publish_cohort(config,manifest,index,approval,journal,identities)
 
 
-def publish_cohort(config, manifest, index, approval, journal, identities):
-    observed = {}
-    for position,(worker,row) in enumerate(zip(config["workers"],index["archives"],strict=True)):
+def attempt_dir(journal, position, row):
+    return journal/f"{position+1:02d}-{row['package'].split('/')[-1]}"
+
+
+def publish_cohort(config, manifest, index, approval, journal, identities, *, start=0, observed=None):
+    if observed is None:
+        observed = {}
+    manual = owner_position(config, index)
+    for position in range(start, len(config["workers"])):
+        worker, row = config["workers"][position], index["archives"][position]
         require(time.time() < approval["deadlineEpoch"], "activation expired with a documented prefix")
-        item = journal/f"{position+1:02d}-{row['package'].split('/')[-1]}"
+        if position == manual:
+            return pause_for_owner(config, index, approval, journal)
+        item = attempt_dir(journal, position, row)
         item.mkdir(mode=0o700)
         sync_directory(journal)
         repo = worker["repository"]
@@ -302,6 +357,156 @@ def checked_receipt(item, row, tag):
     return result
 
 
+def checked_prefix(index, journal, through):
+    observed = {}
+    for position, row in enumerate(index["archives"][:through]):
+        item = attempt_dir(journal, position, row)
+        require((item/"prefix.json").is_file(), f"{row['package']} prior prefix is unresolved")
+        observed[row["package"]] = checked_receipt(item, row, index["auditTag"])
+    return observed
+
+
+def check_vacant_suffix(index, journal, start):
+    for position in range(start, len(index["archives"])):
+        row = index["archives"][position]
+        require(not attempt_dir(journal, position, row).exists(), "a later release attempt already exists")
+        packument(row, index["auditTag"], "vacant")
+
+
+def owner_binding(config, index, position):
+    row = index["archives"][position]
+    return {"position":position+1, "owner":APPROVER, "manifestSHA256":config["manifestSHA256"],
+            "indexSHA256":config["indexSHA256"], "auditTag":index["auditTag"],
+            "archive":{key:row[key] for key in ARCHIVE_FIELDS}}
+
+
+def pause_for_owner(config, index, approval, journal):
+    checked_prefix(index, journal, OWNER_POSITION)
+    check_vacant_suffix(index, journal, OWNER_POSITION)
+    item = attempt_dir(journal, OWNER_POSITION, index["archives"][OWNER_POSITION])
+    item.mkdir(mode=0o700)
+    sync_directory(journal)
+    checkpoint = {**owner_binding(config,index,OWNER_POSITION), "vaultCommit":approval["vaultCommit"],
+                  "activationId":approval["activationId"], "createdEpoch":int(time.time())}
+    path = item/"owner-checkpoint.json"
+    create_record(path, checkpoint)
+    return {"status":"awaiting-owner-step", "checkpointSHA256":digest(path.read_bytes()), **checkpoint}
+
+
+def owner_checkpoint(config, index, journal):
+    position = owner_position(config, index)
+    require(position is not None, "the reviewed plan has no owner-attended step")
+    item = attempt_dir(journal, position, index["archives"][position])
+    data = (item/"owner-checkpoint.json").read_bytes()
+    checkpoint = json.loads(data)
+    require(all(checkpoint[key] == value for key,value in owner_binding(config,index,position).items()),
+            "journal checkpoint differs from the sealed owner step")
+    return item, digest(data), checkpoint
+
+
+def checkpoint_approval(config, approval, checkpoint_sha, checkpoint):
+    bounded_approval(config, approval)
+    require(approval["checkpointSHA256"] == checkpoint_sha and
+            approval["indexSHA256"] == checkpoint["indexSHA256"] and
+            approval["vaultCommit"] == checkpoint["vaultCommit"] and
+            isinstance(approval["approvalRef"],str) and bool(approval["approvalRef"].strip()),
+            "owner approval is not bound to the paused checkpoint")
+
+
+def live_prefix(index, observed):
+    for row in index["archives"][:len(observed)]:
+        local = ROOT/"vault/archives"/row["filename"]
+        actual = packument(row, index["auditTag"], "published", local)
+        require(actual is not None and actual == observed[row["package"]], "verified registry prefix changed")
+
+
+def authorize_owner_step(config, index, journal, approval):
+    item, checkpoint_sha, checkpoint = owner_checkpoint(config, index, journal)
+    attempt_path = item/"owner-attempt.json"
+    require(not attempt_path.exists(), "owner attempt already recorded; do not repeat the write")
+    checkpoint_approval(config, approval, checkpoint_sha, checkpoint)
+    login = approval["freshLoginVerifiedEpoch"]
+    require(type(login) is int and checkpoint["createdEpoch"] <= login <= time.time(),
+            "a fresh owner npm login must be confirmed after the checkpoint")
+    live_prefix(index, checked_prefix(index,journal,OWNER_POSITION))
+    row = index["archives"][OWNER_POSITION]
+    packument(row, index["auditTag"], "vacant")
+    check_vacant_suffix(index, journal, OWNER_POSITION+1)
+    bounded_approval(config, approval)
+    attempt = {"checkpointSHA256":checkpoint_sha, "owner":APPROVER, "approvalRef":approval["approvalRef"],
+               "freshLoginVerifiedEpoch":login, "deadlineEpoch":approval["deadlineEpoch"],
+               "startedEpoch":int(time.time())}
+    create_record(attempt_path, attempt)
+    return {"status":"owner-attempt-recorded", "deadlineEpoch":attempt["deadlineEpoch"],
+            "auditTag":index["auditTag"], "archive":checkpoint["archive"]}
+
+
+def owner_attempt(item, checkpoint_sha, checkpoint):
+    raw = (item/"owner-attempt.json").read_bytes()
+    attempt = json.loads(raw)
+    require(attempt["checkpointSHA256"] == checkpoint_sha and attempt["owner"] == APPROVER and
+            checkpoint["createdEpoch"] <= attempt["freshLoginVerifiedEpoch"] <=
+            attempt["startedEpoch"] < attempt["deadlineEpoch"], "owner attempt does not match the paused checkpoint")
+    return digest(raw), attempt
+
+
+def verify_owner_step(config, manifest, index, journal):
+    item, checkpoint_sha, checkpoint = owner_checkpoint(config, index, journal)
+    attempt_sha, _ = owner_attempt(item, checkpoint_sha, checkpoint)
+    review = item/"owner-verification"
+    require(not review.exists(), "owner verification already opened; preserve it for owner disposition")
+    review.mkdir(mode=0o700)
+    sync_directory(item)
+    row = index["archives"][OWNER_POSITION]
+    result = {"checkpointSHA256":checkpoint_sha,"attemptSHA256":attempt_sha}
+    try:
+        observed = checked_prefix(index,journal,OWNER_POSITION)
+        live_prefix(index, observed)
+        check_vacant_suffix(index,journal,OWNER_POSITION+1)
+        receipt = journal_readback(item,row,index["auditTag"])
+        create_record(review/"registry-readback.json",receipt)
+        observed[OWNER_PACKAGE] = checked_receipt(review,row,index["auditTag"])
+        prefix = prefix_check(index,manifest,review,OWNER_POSITION,observed)
+        create_record(review/"prefix.json",prefix)
+        result.update(status="verified-awaiting-owner",
+                      receiptSHA256=digest((review/"registry-readback.json").read_bytes()),
+                      prefixSHA256=digest((review/"prefix.json").read_bytes()))
+    except RECOVERY_ERRORS as error:
+        result.update(status="unresolved", reason=str(error))
+    path = review/"result.json"
+    create_record(path,result)
+    return {**result, "resultSHA256":digest(path.read_bytes())}
+
+
+def continue_after_owner_step(config, manifest, index, journal, approval):
+    item, checkpoint_sha, checkpoint = owner_checkpoint(config, index, journal)
+    continuation = item/"owner-continuation.json"
+    require(not continuation.exists(), "continuation already recorded; no redispatch is permitted")
+    attempt_sha, attempt = owner_attempt(item, checkpoint_sha, checkpoint)
+    activation_approval(config,index,approval)
+    checkpoint_approval(config,approval,checkpoint_sha,checkpoint)
+    require(approval["activationId"] != checkpoint["activationId"] and
+            approval["approvalRef"] != attempt["approvalRef"], "a separate owner continuation approval is required")
+    review = item/"owner-verification"
+    raw = (review/"result.json").read_bytes()
+    result = json.loads(raw)
+    require(approval["resultSHA256"] == digest(raw) and result["status"] == "verified-awaiting-owner" and
+            result["checkpointSHA256"] == checkpoint_sha and result["attemptSHA256"] == attempt_sha and
+            result["receiptSHA256"] == digest((review/"registry-readback.json").read_bytes()) and
+            result["prefixSHA256"] == digest((review/"prefix.json").read_bytes()), "owner verification evidence changed or is unresolved")
+    observed = checked_prefix(index,journal,OWNER_POSITION)
+    observed[OWNER_PACKAGE] = checked_receipt(review,index["archives"][OWNER_POSITION],index["auditTag"])
+    live_prefix(index, observed)
+    start = OWNER_POSITION+1
+    check_vacant_suffix(index,journal,start)
+    identities = preflight_workers(config,index,approval,start)
+    bounded_approval(config, approval)
+    create_record(continuation,approval)
+    create_record(item/"registry-readback.json",observed[OWNER_PACKAGE])
+    create_record(item/"prefix.json",json.loads((review/"prefix.json").read_text()))
+    return publish_cohort(config,manifest,index,approval,journal,identities,start=start,observed=observed)
+
+
 def reconcile(config, manifest, index, package):
     journal = ROOT/"journals"/config["manifestSHA256"]
     require(journal.is_dir(), "no existing release journal to reconcile")
@@ -313,8 +518,9 @@ def reconcile_attempt(config, manifest, index, package, journal):
     matches = [i for i,row in enumerate(index["archives"]) if row["package"] == package]
     require(len(matches) == 1, "reconciliation package is outside the approved cohort")
     position = matches[0]
+    require(position != owner_position(config,index), "use the owner-step verification path for XVibe")
     row = index["archives"][position]
-    item = journal/f"{position+1:02d}-{package.split('/')[-1]}"
+    item = attempt_dir(journal,position,row)
     require(not (item/"prefix.json").exists(), "the journal already contains a verified prefix for this attempt")
     attempt = json.loads((item/"attempt.json").read_text())
     require(attempt["version"] == 1 and attempt["package"] == package and
@@ -337,12 +543,8 @@ def reconcile_attempt(config, manifest, index, package, journal):
         if not (item/"registry-readback.json").exists():
             receipt = journal_readback(item,row,index["auditTag"])
             create_record(item/"registry-readback.json",receipt)
-        observed = {package:checked_receipt(item,row,index["auditTag"])}
-        for i,previous in enumerate(index["archives"][:position]):
-            previous_name = previous["package"]
-            earlier = journal/f"{i+1:02d}-{previous_name.split('/')[-1]}"
-            require((earlier/"prefix.json").is_file(), f"{previous_name} prior prefix is unresolved")
-            observed[previous_name] = checked_receipt(earlier,previous,index["auditTag"])
+        observed = checked_prefix(index,journal,position)
+        observed[package] = checked_receipt(item,row,index["auditTag"])
         prefix = prefix_check(index,manifest,recovery,position,observed)
         create_record(recovery/"prefix.json",prefix)
     except RECOVERY_ERRORS as error:
@@ -361,18 +563,42 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--activate",type=Path,metavar="OWNER_APPROVAL_JSON")
     mode.add_argument("--reconcile",metavar="PACKAGE")
+    mode.add_argument("--authorize-owner-step",type=Path,metavar="OWNER_APPROVAL_JSON")
+    mode.add_argument("--verify-owner-step",action="store_true")
+    mode.add_argument("--continue-after-owner-step",type=Path,metavar="OWNER_APPROVAL_JSON")
     args = parser.parse_args()
     ROOT = args.work_dir.resolve()
     config,manifest,index,binding = invariant(args.manifest)
     if args.activate:
-        activate(config,manifest,index,binding,json.loads(args.activate.read_text()))
+        result = activate(config,manifest,index,binding,json.loads(args.activate.read_text()))
+        if result is not None:
+            print(json.dumps(result,indent=2))
     elif args.reconcile:
         result = reconcile(config,manifest,index,args.reconcile)
         print(json.dumps(result,indent=2))
         require(result["status"] != "unresolved", "reconciliation requires owner disposition")
+    elif args.authorize_owner_step or args.verify_owner_step or args.continue_after_owner_step:
+        require(all(row["matches"] for row in binding), "canonical GitHub repository mismatch; owner step forbidden")
+        verify_owner_runtime()
+        journal = ROOT/"journals"/config["manifestSHA256"]
+        require(journal.is_dir(), "no existing owner checkpoint journal")
+        with journal_lock(journal):
+            if args.authorize_owner_step:
+                result = authorize_owner_step(config,index,journal,json.loads(args.authorize_owner_step.read_text()))
+            elif args.verify_owner_step:
+                result = verify_owner_step(config,manifest,index,journal)
+            else:
+                approval = json.loads(args.continue_after_owner_step.read_text())
+                result = continue_after_owner_step(config,manifest,index,journal,approval)
+        if result is not None:
+            print(json.dumps(result,indent=2))
+            require(result["status"] != "unresolved", "owner verification requires owner disposition")
     else:
-        print(json.dumps({"mode":"dry-run","dispatches":0,"manifestSHA256":config["manifestSHA256"],
-                          "binding":binding,"ready":all(x["matches"] for x in binding)},indent=2))
+        result = {"mode":"dry-run","dispatches":0,"manifestSHA256":config["manifestSHA256"],
+                  "binding":binding,"ready":all(x["matches"] for x in binding)}
+        if owner_position(config,index) is not None:
+            result["ownerStep"] = {"package":OWNER_PACKAGE,"position":OWNER_POSITION+1}
+        print(json.dumps(result,indent=2))
 
 
 if __name__ == "__main__":

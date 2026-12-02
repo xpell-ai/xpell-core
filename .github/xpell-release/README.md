@@ -20,3 +20,17 @@ Registry readback has one journaled window per attempt, bounded to 15 minutes wi
 The publisher computes the final pre-write deadline from the earlier of the eight-minute window measured from the journaled dispatch time and the owner activation expiry. It reserves 180 seconds for a single npm process plus a 30-second shutdown margin. Queueing and runner setup consume that time. A process deadline also covers live custody reads, earlier package checks, OIDC claims, and toolchain verification. The worker checks the reserve again before it starts npm.
 
 The owning workflows need the `mode` and `dispatch_epoch` inputs and the updated worker before a future production approval. The Core review leaves publication disabled and preserves identity-probe mode.
+
+## Owner-attended XVibe checkpoint
+
+The reviewed coordination plan can set `method: owner_attended` on the `@xpell/vibe` worker entry at position six of a twelve-package cohort. Other entries use `github_actions` (the default). Validate the plan in the usual dry run. An interleaved activation approval also supplies `ownerStep: @xpell/vibe` and the exact `indexSHA256` alongside the existing activation fields. Activation verifies all archive bindings and registry vacancy, then runs the first five hosted workers and exits at a durable `awaiting-owner-step` checkpoint.
+
+Use the same private working directory and manifest for each subsequent invocation. These options require separate owner approval before live use.
+
+| Coordinator option | Required approval and result |
+| --- | --- |
+| `--authorize-owner-step APPROVAL_JSON` | Provide `owner`, `manifestSHA256`, `indexSHA256`, `vaultCommit`, `checkpointSHA256`, `approvalRef`, `deadlineEpoch` and `freshLoginVerifiedEpoch` as integer UTC seconds. Confirm the actual fresh npm owner login after the pause before providing the attestation. The coordinator rechecks the prefix and vacancy, then records the one-attempt intent. The owner performs the separately authorized action within the recorded deadline using the exact archive and audit tag. |
+| `--verify-owner-step` | After the owner action, open a single bounded readback window for the exact version, tags, bytes and SRI. Install and verify the six-package prefix in a fresh registry-only consumer. A successful review returns `verified-awaiting-owner` and a `resultSHA256`. |
+| `--continue-after-owner-step APPROVAL_JSON` | Bind a distinct `approvalRef`, the `checkpointSHA256` and the exact `resultSHA256` to a fresh activation approval. Use a new activation ID, deadline, and the precise protected workflow heads for positions seven through twelve. The coordinator verifies the live prefix, suffix vacancy and untouched suffix journal, then consumes this approval once before dispatching the suffix. |
+
+There is no hosted XVibe dispatch. Keep the same journal after an interrupted or ambiguous attempt. An existing owner attempt or continuation intent blocks a repeat, and unresolved readback or prefix evidence blocks continuation. The regular hosted `--reconcile` path remains available for hosted attempts in either prefix or suffix.
