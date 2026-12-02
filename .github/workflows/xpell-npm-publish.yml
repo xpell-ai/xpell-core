@@ -4,9 +4,15 @@ run-name: Sealed npm activation ${{ inputs.activation_id }}
 on:
   workflow_dispatch:
     inputs:
-      vault_commit:
-        description: Exact commit of the private release custody repository
+      mode:
+        description: Validate identity without publishing
         required: true
+        default: probe
+        type: choice
+        options: [probe, publish]
+      vault_commit:
+        description: Exact private custody commit, for publish mode only
+        required: false
         type: string
       workflow_commit:
         description: Approved commit of this repository's workflow
@@ -27,8 +33,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  identity-probe:
+    if: inputs.mode == 'probe' && github.ref == 'refs/heads/main' && github.actor == 'fridman-tamir' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    environment: npm-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Read the exact probe code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/xpell-release
+      - name: Set up the pinned Node runtime
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24.23.0
+          package-manager-cache: false
+      - name: Verify the signed GitHub identity
+        run: node .github/xpell-release/oidc-check.mjs
+
   publish:
-    if: github.ref == 'refs/heads/main' && github.actor == 'fridman-tamir' && github.run_attempt == 1
+    if: inputs.mode == 'publish' && github.ref == 'refs/heads/main' && github.actor == 'fridman-tamir' && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     environment: npm-release
