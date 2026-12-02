@@ -26,6 +26,10 @@ on:
         description: Owner's release activation expiry in UTC epoch seconds
         required: true
         type: string
+      dispatch_epoch:
+        description: Journaled dispatch time in UTC epoch seconds, for publish mode only
+        required: false
+        type: string
 
 permissions: {}
 concurrency:
