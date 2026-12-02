@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.1.0] — Unreleased candidate
+
+Aligns the Core package with the coordinated 2.1.0 SDK. The existing browser, CommonJS and ESM entry points remain available.
+
 ## [2.0.8] — 2026-11-13 (unreleased candidate)
 
 - Compared with public 2.0.7 declarations: add semantic-child/slot design metadata and optional scheduler cancellation.
