@@ -266,41 +266,43 @@ class BudgetTests(unittest.TestCase):
         index = json.dumps({"manifestSHA256":APPROVED,"archives":[row],"auditTag":TAG}).encode()
         config = root/"approval.json"
         config.write_text(json.dumps({"releaseEnabled":True,"repository":REPOSITORY,"privateRepository":False,
-                          "package":PACKAGE,"indexSHA256":release.digest(index),"manifestSHA256":APPROVED}))
+                          "package":PACKAGE,"indexSHA256":release.digest(index),"manifestSHA256":APPROVED,
+                          "vaultBindingSHA256":"a"*64}))
         event = root/"event.json"
         event.write_text(json.dumps({"sender":ACTOR,"repository":{"private":False}}))
         env = {"GITHUB_EVENT_PATH":str(event),"GITHUB_REPOSITORY":REPOSITORY,"GITHUB_REF":"refs/heads/main",
                "GITHUB_REF_PROTECTED":"true",
                "GITHUB_WORKFLOW_REF":f"{REPOSITORY}/{release.WORKFLOW}@refs/heads/main","GITHUB_SHA":HEAD,
                "GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_RUN_ATTEMPT":"1","GITHUB_ACTOR":release.APPROVER,
-               "GITHUB_TRIGGERING_ACTOR":release.APPROVER,"XPELL_RELEASE_VAULT":"xpell-ai/test-vault",
+               "GITHUB_TRIGGERING_ACTOR":release.APPROVER,"XPELL_VAULT_BINDING":"fixture-binding",
                "XPELL_VAULT_TOKEN":"fixture"}
         return config,env,index,raw
 
     def test_queue_exhaustion_stops_before_any_custody_read(self):
         with tempfile.TemporaryDirectory() as work:
             config,env,_,_ = self.worker_fixture(Path(work))
-            with patch("release.time.time",return_value=NOW),patch("release.vault_file") as vault, \
+            with patch("release.time.time",return_value=NOW),patch("release.verify_vault_binding") as binding, \
                  patch("release.subprocess.run") as publish:
                 with self.assertRaisesRegex(release.StopRelease,"insufficient time"):
                     release.worker(config,self.worker_inputs(NOW-271),env)
-                vault.assert_not_called()
+                binding.assert_not_called()
                 publish.assert_not_called()
 
     def test_unprotected_worker_stops_before_custody(self):
         with tempfile.TemporaryDirectory() as work:
             config,env,_,_ = self.worker_fixture(Path(work))
             env["GITHUB_REF_PROTECTED"] = "false"
-            with patch("release.vault_file") as vault:
+            with patch("release.verify_vault_binding") as binding:
                 with self.assertRaisesRegex(release.StopRelease,"outside the approved"):
                     release.worker(config,self.worker_inputs(NOW),env)
-                vault.assert_not_called()
+                binding.assert_not_called()
 
     def test_running_prewrite_work_is_interrupted_and_never_publishes(self):
         with tempfile.TemporaryDirectory() as work:
             config,env,_,_ = self.worker_fixture(Path(work))
             with patch("release.time.time",return_value=NOW), \
                  patch("release.prewrite_deadline",side_effect=lambda *_:time.monotonic()+0.025), \
+                 patch("release.verify_vault_binding",return_value="example/vault"), \
                  patch("release.vault_file",side_effect=lambda *args:time.sleep(0.15)), \
                  patch("release.subprocess.run") as publish:
                 with self.assertRaisesRegex(release.StopRelease,"pre-write budget expired"):
@@ -311,13 +313,17 @@ class BudgetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             config,env,custody,archive = self.worker_fixture(Path(work))
             with patch("release.time.time",return_value=NOW),patch("release.vault_file",side_effect=[custody,archive]), \
+                 patch("release.verify_vault_binding",return_value="example/vault") as binding, \
                  patch("release.packument"),patch("release.read_claims"), \
                  patch("release.subprocess.check_output",side_effect=[release.NODE,release.NPM]), \
                  patch("release.subprocess.run") as publish:
                 release.worker(config,self.worker_inputs(NOW),env)
+                binding.assert_called_once_with("fixture-binding","fixture","a"*64)
                 publish.assert_called_once()
                 self.assertEqual(publish.call_args.kwargs["timeout"],180)
                 self.assertIn("--fetch-retries=0",publish.call_args.args[0])
+                self.assertNotIn("XPELL_VAULT_BINDING",publish.call_args.kwargs["env"])
+                self.assertNotIn("XPELL_VAULT_TOKEN",publish.call_args.kwargs["env"])
 
     def test_readback_polls_at_most_once_per_minute_for_fifteen_minutes(self):
         clock=[0.0]
