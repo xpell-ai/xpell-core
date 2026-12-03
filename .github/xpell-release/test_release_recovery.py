@@ -213,6 +213,55 @@ class RecoveryTests(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(release.StopRelease):
                 coordinate.verify_run(attempt,changed)
 
+    def test_initial_incomplete_identity_is_rechecked_without_dispatching(self):
+        self.pending()
+        attempt = json.loads((self.item/"attempt.json").read_text())
+        partial = git_run(status="queued",triggering_actor=None,head_repository=None)
+        with patch("coordinate.gh",side_effect=[partial,git_run()]) as api, \
+             patch("coordinate.time.time",return_value=NOW), patch("coordinate.time.sleep") as sleep:
+            observed = coordinate.await_run(attempt,170,NOW+600)
+        self.assertEqual(observed["id"],170)
+        self.assertEqual(api.call_count,2)
+        sleep.assert_called_once_with(2)
+        self.assertEqual(len(self.posts),1)
+
+    def test_active_workflow_name_placeholder_waits_for_exact_activation_title(self):
+        self.pending()
+        attempt = json.loads((self.item/"attempt.json").read_text())
+        name = coordinate.WORKFLOW_DISPLAY_NAME
+        queued = git_run(status="queued",display_title=name,name=name)
+        with patch("coordinate.gh",side_effect=[queued,git_run()]) as api, \
+             patch("coordinate.time.time",return_value=NOW), patch("coordinate.time.sleep"):
+            self.assertEqual(coordinate.await_run(attempt,170,NOW+600)["id"],170)
+        self.assertEqual(api.call_count,2)
+        for status,title in (("completed",name),("queued","Sealed npm activation other")):
+            with self.subTest(status=status,title=title), \
+                 self.assertRaisesRegex(release.StopRelease,"differs in: display_title"):
+                coordinate.verify_run(attempt,git_run(status=status,display_title=title,name=title),allow_pending=True)
+
+    def test_missing_fields_in_a_completed_run_fail_with_safe_diagnostics(self):
+        self.pending()
+        attempt = json.loads((self.item/"attempt.json").read_text())
+        with self.assertRaisesRegex(release.StopRelease,r"triggering_actor\.login, triggering_actor\.id"):
+            coordinate.verify_run(attempt,git_run(triggering_actor=None),allow_pending=True)
+
+    def test_present_identity_drift_is_rejected_even_if_other_fields_are_pending(self):
+        self.pending()
+        attempt = json.loads((self.item/"attempt.json").read_text())
+        wrong = git_run(status="queued",triggering_actor=None,head_sha="untrusted_value")
+        with self.assertRaisesRegex(release.StopRelease,r"differs in: head_sha$"):
+            coordinate.verify_run(attempt,wrong,allow_pending=True)
+
+    def test_incomplete_run_identity_retry_is_bounded(self):
+        self.pending()
+        attempt = json.loads((self.item/"attempt.json").read_text())
+        partial = git_run(status="in_progress",head_repository=None)
+        with patch("coordinate.gh",return_value=partial), \
+             patch("coordinate.time.time",side_effect=[NOW,NOW,NOW,NOW,NOW+46,NOW+46]), \
+             patch("coordinate.time.sleep"), \
+             self.assertRaisesRegex(release.StopRelease,"incomplete workflow run identity"):
+            coordinate.await_run(attempt,170,NOW+600)
+
     def test_active_candidate_stays_unresolved_after_registry_verification(self):
         self.pending()
         self.run_candidates = [git_run(status="in_progress",conclusion=None)]
