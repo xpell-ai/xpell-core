@@ -319,18 +319,21 @@ def activation_approval(config, index, approval):
         require(approval["indexSHA256"] == config["indexSHA256"], "owner approval does not match the custody index")
 
 
-def preflight_workers(config, index, approval, start=0):
+def preflight_workers(config, index, approval, start=0, *, hosted_xvibe=False):
     manual = owner_position(config, index)
     identities = {}
     for position in range(start, len(config["workers"])):
         worker, row = config["workers"][position], index["archives"][position]
         packument(row,index["auditTag"],"vacant")
-        if position == manual:
+        if position == manual and not hosted_xvibe:
             continue
         repo = worker["repository"]
         head = approval["workflowHeads"][repo]
         require(re.fullmatch(r"[0-9a-f]{40}", head), "invalid approved workflow head")
         repository = gh(f"repos/{repo}")
+        if hosted_xvibe and position == OWNER_POSITION:
+            require(repository.get("visibility") == "public" and repository.get("private") is False,
+                    "hosted XVibe transition requires the public owning repository")
         workflow = gh(f"repos/{repo}/actions/workflows/{Path(WORKFLOW).name}")
         require(repository["full_name"] == repo and repository["default_branch"] == "main" and
                 workflow["path"] == WORKFLOW and workflow["state"] == "active" and
@@ -443,44 +446,49 @@ def publish_cohort(config, manifest, index, approval, journal, identities, *, st
         observed = {}
     manual = owner_position(config, index)
     for position in range(start, len(config["workers"])):
-        worker, row = config["workers"][position], index["archives"][position]
+        row = index["archives"][position]
         require(time.time() < approval["deadlineEpoch"], "activation expired with a documented prefix")
         if position == manual:
             return pause_for_owner(config, index, approval, journal)
         item = attempt_dir(journal, position, row)
         item.mkdir(mode=0o700)
         sync_directory(journal)
-        repo = worker["repository"]
-        head = approval["workflowHeads"][repo]
-        packument(row,index["auditTag"],"vacant")
-        sent = int(time.time())
-        inputs = {"mode":"publish","vault_commit":approval["vaultCommit"],"workflow_commit":head,
-                  "activation_id":approval["activationId"],"dispatch_epoch":str(sent),
-                  "deadline_epoch":str(approval["deadlineEpoch"])}
-        prewrite_deadline(inputs)
-        repo_id,workflow_id = identities[repo]
-        attempt = {"version":1,"manifestSHA256":config["manifestSHA256"],"package":row["package"],
-                   "repo":repo,"repositoryId":repo_id,"workflowId":workflow_id,"head":head,"inputs":inputs,
-                   "runTitle":"Sealed npm activation "+approval["activationId"]}
-        create_record(item/"attempt.json",attempt)
-        try:
-            result = gh(f"repos/{repo}/actions/workflows/{workflow_id}/dispatches", {"ref":"main","inputs":inputs})
-            run_id = result.get("workflow_run_id")
-            require(type(run_id) is int and run_id > 0, "unconfirmed dispatch; reconcile before continuing")
-            create_record(item/"dispatch.json",result)
-            run = await_run(attempt,run_id,approval["deadlineEpoch"])
-            create_record(item/"run.json", {key:run[key] for key in ("id","status","conclusion","head_sha","html_url")})
-            require(run["conclusion"] == "success", f"{repo} outcome requires owner reconciliation")
-            receipt = journal_readback(item,row,index["auditTag"])
-            create_record(item/"registry-readback.json",receipt)
-            observed[row["package"]]=receipt
-            prefix = prefix_check(index,manifest,item,position,observed)
-            create_record(item/"prefix.json",prefix)
-        except RECOVERY_ERRORS as error:
-            create_record(item/"unresolved.json",{"status":"unresolved","reason":str(error)})
-            raise StopRelease(f"{row['package']} stopped; reconcile the existing journal without redispatch") from error
-        print(f"{row['package']} done; {prefix['verifiedFiles']} installed SDK files verified.",flush=True)
+        publish_worker(config,manifest,index,approval,item,identities,position,observed)
 
+
+def publish_worker(config, manifest, index, approval, item, identities, position, observed):
+    worker, row = config["workers"][position], index["archives"][position]
+    require(time.time() < approval["deadlineEpoch"], "activation expired with a documented prefix")
+    repo = worker["repository"]
+    head = approval["workflowHeads"][repo]
+    packument(row,index["auditTag"],"vacant")
+    sent = int(time.time())
+    inputs = {"mode":"publish","vault_commit":approval["vaultCommit"],"workflow_commit":head,
+              "activation_id":approval["activationId"],"dispatch_epoch":str(sent),
+              "deadline_epoch":str(approval["deadlineEpoch"])}
+    prewrite_deadline(inputs)
+    repo_id,workflow_id = identities[repo]
+    attempt = {"version":1,"manifestSHA256":config["manifestSHA256"],"package":row["package"],
+               "repo":repo,"repositoryId":repo_id,"workflowId":workflow_id,"head":head,"inputs":inputs,
+               "runTitle":"Sealed npm activation "+approval["activationId"]}
+    create_record(item/"attempt.json",attempt)
+    try:
+        result = gh(f"repos/{repo}/actions/workflows/{workflow_id}/dispatches", {"ref":"main","inputs":inputs})
+        run_id = result.get("workflow_run_id")
+        require(type(run_id) is int and run_id > 0, "unconfirmed dispatch; reconcile before continuing")
+        create_record(item/"dispatch.json",result)
+        run = await_run(attempt,run_id,approval["deadlineEpoch"])
+        create_record(item/"run.json", {key:run[key] for key in ("id","status","conclusion","head_sha","html_url")})
+        require(run["conclusion"] == "success", f"{repo} outcome requires owner reconciliation")
+        receipt = journal_readback(item,row,index["auditTag"])
+        create_record(item/"registry-readback.json",receipt)
+        observed[row["package"]]=receipt
+        prefix = prefix_check(index,manifest,item,position,observed)
+        create_record(item/"prefix.json",prefix)
+    except RECOVERY_ERRORS as error:
+        create_record(item/"unresolved.json",{"status":"unresolved","reason":str(error)})
+        raise StopRelease(f"{row['package']} stopped; reconcile the existing journal without redispatch") from error
+    print(f"{row['package']} done; {prefix['verifiedFiles']} installed SDK files verified.",flush=True)
 
 def checked_receipt(item, row, tag):
     result = json.loads((item/"registry-readback.json").read_text())
@@ -558,7 +566,8 @@ def live_prefix(index, observed):
 def authorize_owner_step(config, index, journal, approval):
     item, checkpoint_sha, checkpoint = owner_checkpoint(config, index, journal)
     attempt_path = item/"owner-attempt.json"
-    require(not attempt_path.exists(), "owner attempt already recorded; do not repeat the write")
+    require(not attempt_path.exists() and not (item/"hosted-transition.json").exists(),
+            "XVibe attempt already recorded; do not repeat the write")
     checkpoint_approval(config, approval, checkpoint_sha, checkpoint)
     login = approval["freshLoginVerifiedEpoch"]
     require(type(login) is int and checkpoint["createdEpoch"] <= login <= time.time(),
@@ -642,6 +651,48 @@ def continue_after_owner_step(config, manifest, index, journal, approval):
     return publish_cohort(config,manifest,index,approval,journal,identities,start=start,observed=observed)
 
 
+def resume_hosted_xvibe(config, manifest, index, journal, approval):
+    item, checkpoint_sha, checkpoint = owner_checkpoint(config,index,journal)
+    activation_approval(config,index,approval)
+    checkpoint_approval(config,approval,checkpoint_sha,checkpoint)
+    owners = [worker["repository"] for worker in config["workers"][OWNER_POSITION:]]
+    require(owners[0] == "xpell-ai/xvibe" and set(approval["workflowHeads"]) == set(owners) and
+            approval["activationId"] != checkpoint["activationId"] and approval.get("continueOnVerifiedXVibe") is True,
+            "hosted XVibe approval must bind a new activation and the exact conditional suffix")
+    require(sorted(file.name for file in item.iterdir()) == ["owner-checkpoint.json"],
+            "XVibe attempt or transition already recorded; no redispatch is permitted")
+    observed = checked_prefix(index,journal,OWNER_POSITION)
+    live_prefix(index,observed)
+    check_vacant_suffix(index,journal,OWNER_POSITION+1)
+    identities = preflight_workers(config,index,approval,OWNER_POSITION,hosted_xvibe=True)
+    bounded_approval(config,approval)
+
+    transition = item/"hosted-transition.json"
+    create_record(transition,approval)
+    publish_worker(config,manifest,index,approval,item,identities,OWNER_POSITION,observed)
+    observed = checked_prefix(index,journal,OWNER_POSITION+1)
+    result = item/"hosted-result.json"
+    create_record(result,{
+        "status":"verified-six-package-prefix", "checkpointSHA256":checkpoint_sha,
+        "transitionSHA256":digest(transition.read_bytes()),
+        "attemptSHA256":digest((item/"attempt.json").read_bytes()),
+        "runSHA256":digest((item/"run.json").read_bytes()),
+        "receiptSHA256":digest((item/"registry-readback.json").read_bytes()),
+        "prefixSHA256":digest((item/"prefix.json").read_bytes()),
+    })
+    live_prefix(index,observed)
+    check_vacant_suffix(index,journal,OWNER_POSITION+1)
+    bounded_approval(config,approval)
+    result_sha = digest(result.read_bytes())
+    create_record(item/"hosted-continuation.json",{
+        "approvalRef":approval["approvalRef"], "activationId":approval["activationId"],
+        "checkpointSHA256":checkpoint_sha, "resultSHA256":result_sha,
+        "condition":"verified-six-package-prefix",
+    })
+    publish_cohort(config,manifest,index,approval,journal,identities,start=OWNER_POSITION+1,observed=observed)
+    return {"status":"verified-hosted-cohort", "checkpointSHA256":checkpoint_sha, "resultSHA256":result_sha}
+
+
 def reconcile(config, manifest, index, package):
     journal = release_journal(config)
     require(journal.is_dir(), "no existing release journal to reconcile")
@@ -653,9 +704,10 @@ def reconcile_attempt(config, manifest, index, package, journal):
     matches = [i for i,row in enumerate(index["archives"]) if row["package"] == package]
     require(len(matches) == 1, "reconciliation package is outside the approved cohort")
     position = matches[0]
-    require(position != owner_position(config,index), "use the owner-step verification path for XVibe")
     row = index["archives"][position]
     item = attempt_dir(journal,position,row)
+    require(position != owner_position(config,index) or (item/"hosted-transition.json").is_file(),
+            "use the owner-step verification path for XVibe")
     require(not (item/"prefix.json").exists(), "the journal already contains a verified prefix for this attempt")
     attempt = json.loads((item/"attempt.json").read_text())
     require(attempt["version"] == 1 and attempt["package"] == package and
@@ -702,6 +754,7 @@ def main():
     mode.add_argument("--authorize-owner-step",type=Path,metavar="OWNER_APPROVAL_JSON")
     mode.add_argument("--verify-owner-step",action="store_true")
     mode.add_argument("--continue-after-owner-step",type=Path,metavar="OWNER_APPROVAL_JSON")
+    mode.add_argument("--resume-hosted-xvibe",type=Path,metavar="OWNER_TRANSITION_APPROVAL_JSON")
     args = parser.parse_args()
     ROOT = args.work_dir.resolve()
     config,manifest,index,binding = invariant(args.manifest)
@@ -717,7 +770,7 @@ def main():
         result = reconcile(config,manifest,index,args.reconcile)
         print(json.dumps(result,indent=2))
         require(result["status"] != "unresolved", "reconciliation requires owner disposition")
-    elif args.authorize_owner_step or args.verify_owner_step or args.continue_after_owner_step:
+    elif args.authorize_owner_step or args.verify_owner_step or args.continue_after_owner_step or args.resume_hosted_xvibe:
         require(all(row["matches"] for row in binding), "canonical GitHub repository mismatch; owner step forbidden")
         verify_owner_runtime()
         journal = release_journal(config)
@@ -727,9 +780,12 @@ def main():
                 result = authorize_owner_step(config,index,journal,json.loads(args.authorize_owner_step.read_text()))
             elif args.verify_owner_step:
                 result = verify_owner_step(config,manifest,index,journal)
-            else:
+            elif args.continue_after_owner_step:
                 approval = json.loads(args.continue_after_owner_step.read_text())
                 result = continue_after_owner_step(config,manifest,index,journal,approval)
+            else:
+                approval = json.loads(args.resume_hosted_xvibe.read_text())
+                result = resume_hosted_xvibe(config,manifest,index,journal,approval)
         if result is not None:
             print(json.dumps(result,indent=2))
             require(result["status"] != "unresolved", "owner verification requires owner disposition")

@@ -42,3 +42,8 @@ Use the same private working directory and manifest for each subsequent invocati
 | `--continue-after-owner-step APPROVAL_JSON` | Bind a distinct `approvalRef`, the `checkpointSHA256` and the exact `resultSHA256` to a fresh activation approval. Use a new activation ID, deadline, and the precise protected workflow heads for positions seven through twelve. The coordinator verifies the live prefix, suffix vacancy and untouched suffix journal, then consumes this approval once before dispatching the suffix. |
 
 There is no hosted XVibe dispatch. Keep the same journal after an interrupted or ambiguous attempt. An existing owner attempt or continuation intent blocks a repeat, and unresolved readback or prefix evidence blocks continuation. The regular hosted `--reconcile` path remains available for hosted attempts in either prefix or suffix.
+
+
+## Public XVibe transition
+
+A separate owner decision can authorize `--resume-hosted-xvibe APPROVAL_JSON` against the existing position-six checkpoint. The approval binds the checkpoint and original seal, a fresh bounded activation, the seven protected workflow heads, its approval reference, and `continueOnVerifiedXVibe: true`. The coordinator validates the existing published prefix, requires an unused checkpoint and a public XVibe repository, then records the transition and dispatches XVibe once. After matching the registry archive and testing the six-package prefix, it records a result digest and consumes the conditional approval against that digest before dispatching position seven. Keep the original checkpoint, hosted attempt, result and continuation records. A recorded transition blocks another dispatch or manual attempt at that checkpoint.

@@ -37,6 +37,8 @@ class OwnerCheckpointTests(unittest.TestCase):
         self.posts = []
         self.queries = []
         self.bad_tarball = None
+        self.hosted_xvibe = False
+        self.xvibe_public = True
         vault = self.root / "vault/archives"
         vault.mkdir(parents=True)
         for name in NAMES:
@@ -88,10 +90,13 @@ class OwnerCheckpointTests(unittest.TestCase):
         if route == "user":
             return actor
         _, owner, slug, *suffix = route.split("/")
-        name = "@xpell/" + slug
-        self.assertNotEqual(name,"@xpell/vibe")
+        name = "@xpell/vibe" if slug == "xvibe" else "@xpell/" + slug
+        if not self.hosted_xvibe:
+            self.assertNotEqual(name,"@xpell/vibe")
         position = NAMES.index(name)
         repo = {"id":100+position, "full_name":owner+"/"+slug, "default_branch":"main"}
+        if position == 5:
+            repo.update(visibility="public" if self.xvibe_public else "private",private=not self.xvibe_public)
         workflow_id = 200+position
         run_id = 300+position
         if payload is not None:
@@ -100,7 +105,13 @@ class OwnerCheckpointTests(unittest.TestCase):
             self.assertEqual(attempt["inputs"],payload["inputs"])
             self.assertEqual(suffix,["actions","workflows",str(workflow_id),"dispatches"])
             if position > 5:
-                self.assertTrue((self.manual/"owner-continuation.json").exists())
+                if self.hosted_xvibe:
+                    result = (self.manual/"hosted-result.json").read_bytes()
+                    continuation = json.loads((self.manual/"hosted-continuation.json").read_text())
+                    self.assertEqual(continuation["resultSHA256"],release.digest(result))
+                    self.assertEqual(continuation["approvalRef"],"one conditional batch")
+                else:
+                    self.assertTrue((self.manual/"owner-continuation.json").exists())
                 self.assertTrue((self.manual/"prefix.json").exists())
             self.posts.append(name)
             self.published.add(name)
@@ -188,6 +199,63 @@ class OwnerCheckpointTests(unittest.TestCase):
         approval = {**self.approval, "checkpointSHA256":self.checkpoint, "resultSHA256":result["resultSHA256"],
                     "approvalRef":"owner-continuation","activationId":"c"*32, **changes}
         return coordinate.continue_after_owner_step(self.config,self.manifest,self.index,self.journal,approval)
+
+    def host_batch(self, **changes):
+        self.hosted_xvibe = True
+        self.config["workers"][5]["repository"] = "xpell-ai/xvibe"
+        approval = {**self.approval, "checkpointSHA256":self.checkpoint,"approvalRef":"one conditional batch",
+                    "activationId":"c"*32,"continueOnVerifiedXVibe":True,
+                    "workflowHeads":{worker["repository"]:HEAD for worker in self.config["workers"][5:]},**changes}
+        return coordinate.resume_hosted_xvibe(self.config,self.manifest,self.index,self.journal,approval)
+
+    def test_hosted_transition_preserves_checkpoint_and_binds_suffix_to_verified_result(self):
+        self.pause()
+        checkpoint = (self.manual/"owner-checkpoint.json").read_bytes()
+        result = self.host_batch()
+        self.assertEqual(result["status"],"verified-hosted-cohort")
+        self.assertEqual(self.posts,NAMES)
+        self.assertEqual((self.manual/"owner-checkpoint.json").read_bytes(),checkpoint)
+        verification = json.loads((self.manual/"hosted-result.json").read_text())
+        self.assertEqual(verification["checkpointSHA256"],self.checkpoint)
+        self.assertEqual(verification["receiptSHA256"],release.digest((self.manual/"registry-readback.json").read_bytes()))
+        self.assertEqual(verification["prefixSHA256"],release.digest((self.manual/"prefix.json").read_bytes()))
+        self.assertEqual(result["resultSHA256"],release.digest((self.manual/"hosted-result.json").read_bytes()))
+        self.assertFalse((self.manual/"owner-attempt.json").exists())
+        with self.assertRaisesRegex(release.StopRelease,"no redispatch"):
+            self.host_batch()
+        with self.assertRaisesRegex(release.StopRelease,"already recorded"):
+            self.authorize()
+
+    def test_hosted_transition_requires_checkpoint_and_explicit_conditional_approval(self):
+        self.pause()
+        for changes in ({"checkpointSHA256":"c"*64},{"continueOnVerifiedXVibe":False},
+                        {"activationId":self.approval["activationId"]},{"workflowHeads":{}}):
+            with self.subTest(**changes),self.assertRaises(release.StopRelease):
+                self.host_batch(**changes)
+        self.assertEqual(self.posts,NAMES[:5])
+        self.assertFalse((self.manual/"hosted-transition.json").exists())
+
+    def test_hosted_transition_refuses_private_repository_and_existing_owner_intent(self):
+        self.pause()
+        self.xvibe_public = False
+        with self.assertRaisesRegex(release.StopRelease,"public owning repository"):
+            self.host_batch()
+        self.xvibe_public = True
+        self.authorize()
+        with self.assertRaisesRegex(release.StopRelease,"no redispatch"):
+            self.host_batch()
+        self.assertEqual(self.posts,NAMES[:5])
+
+    def test_hosted_transition_stops_before_suffix_on_xvibe_archive_mismatch(self):
+        self.pause()
+        self.bad_tarball = "@xpell/vibe"
+        with self.assertRaisesRegex(release.StopRelease,"without redispatch"):
+            self.host_batch()
+        self.assertEqual(self.posts,NAMES[:6])
+        self.assertFalse((self.manual/"hosted-result.json").exists())
+        self.assertFalse((self.manual/"hosted-continuation.json").exists())
+        with self.assertRaisesRegex(release.StopRelease,"no redispatch"):
+            self.host_batch()
 
     def positive_verification(self):
         self.pause()
