@@ -39,6 +39,7 @@ class OwnerCheckpointTests(unittest.TestCase):
         self.bad_tarball = None
         self.hosted_xvibe = False
         self.xvibe_public = True
+        self.interrupt_hosted_read = False
         vault = self.root / "vault/archives"
         vault.mkdir(parents=True)
         for name in NAMES:
@@ -123,6 +124,9 @@ class OwnerCheckpointTests(unittest.TestCase):
         if suffix[:2] == ["actions","workflows"]:
             return {"id":workflow_id,"state":"active","path":release.WORKFLOW}
         if suffix == ["actions","runs",str(run_id)]:
+            if position == 6 and self.interrupt_hosted_read:
+                self.interrupt_hosted_read = False
+                raise release.StopRelease("GitHub response unavailable; do not repeat a dispatch")
             item = coordinate.attempt_dir(self.journal,position,self.row(name))
             attempt = json.loads((item/"attempt.json").read_text())
             return {"id":run_id,"workflow_id":workflow_id,"path":release.WORKFLOW,"head_sha":HEAD,"head_branch":"main",
@@ -256,6 +260,46 @@ class OwnerCheckpointTests(unittest.TestCase):
         self.assertFalse((self.manual/"hosted-continuation.json").exists())
         with self.assertRaisesRegex(release.StopRelease,"no redispatch"):
             self.host_batch()
+
+    def interrupted_hosted_batch(self):
+        self.pause()
+        self.interrupt_hosted_read = True
+        with self.assertRaisesRegex(release.StopRelease,"without redispatch"):
+            self.host_batch()
+        self.assertEqual(self.posts,NAMES[:7])
+        item = coordinate.attempt_dir(self.journal,6,self.index["archives"][6])
+        self.assertTrue((item/"dispatch.json").is_file())
+        self.assertFalse((item/"run.json").exists())
+        approval = json.loads((self.manual/"hosted-transition.json").read_text())
+        return item,approval
+
+    def test_reconciled_hosted_status_read_can_continue_only_with_same_batch(self):
+        item,approval = self.interrupted_hosted_batch()
+        self.assertEqual(coordinate.reconcile(self.config,self.manifest,self.index,NAMES[6])["status"],
+                         "verified-awaiting-owner")
+        original_failure = (item/"unresolved.json").read_bytes()
+        changed = {**approval,"activationId":"d"*32}
+        with self.assertRaisesRegex(release.StopRelease,"approval or verified XVibe result changed"):
+            coordinate.continue_hosted_after_read_failure(self.config,self.manifest,self.index,self.journal,changed)
+        result = coordinate.continue_hosted_after_read_failure(self.config,self.manifest,self.index,self.journal,approval)
+        self.assertEqual(result["status"],"verified-hosted-cohort")
+        self.assertEqual(self.posts,NAMES)
+        self.assertEqual((item/"unresolved.json").read_bytes(),original_failure)
+        recorded = json.loads((item/"reconciliation/batch-continuation.json").read_text())
+        self.assertEqual(recorded["runId"],306)
+        self.assertEqual(recorded["xvibeResultSHA256"],result["resultSHA256"])
+        with self.assertRaisesRegex(release.StopRelease,"complete verified prefix"):
+            coordinate.continue_hosted_after_read_failure(self.config,self.manifest,self.index,self.journal,approval)
+        self.assertEqual(self.posts,NAMES)
+
+    def test_hosted_batch_refuses_tampered_reconciliation_and_does_not_redispatch(self):
+        item,approval = self.interrupted_hosted_batch()
+        coordinate.reconcile(self.config,self.manifest,self.index,NAMES[6])
+        (item/"reconciliation/consumer/package-lock.json").write_text("{}")
+        with self.assertRaisesRegex(release.StopRelease,"no verified successful reconciliation"):
+            coordinate.continue_hosted_after_read_failure(self.config,self.manifest,self.index,self.journal,approval)
+        self.assertEqual(self.posts,NAMES[:7])
+        self.assertFalse((item/"reconciliation/batch-continuation.json").exists())
 
     def positive_verification(self):
         self.pause()
