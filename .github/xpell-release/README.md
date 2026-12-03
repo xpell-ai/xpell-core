@@ -13,6 +13,8 @@ The first command validates the local plan and sealed files. The second command 
 
 The coordinator records the owning repository and workflow IDs, activation ID, attempt time, exact workflow head, and dispatch payload before sending one request. If the response has a run ID, recovery verifies that run. Otherwise it queries the exact owning workflow within the journaled time window and requires a unique title and matching main ref, actor, triggering actor, commit, and first attempt. Missing, ambiguous, rerun, or active matches leave an unresolved result.
 
+An ID returned by dispatch can briefly report an incomplete identity or the workflow name while GitHub prepares its exact activation title. The coordinator waits up to 45 seconds for those provisional observations and requires the full identity before accepting the run. Identity mismatches identify the fields involved. A concrete conflict or incomplete terminal response stops the coordinator.
+
 Registry readback has one journaled window per attempt, bounded to 15 minutes with at least one minute between samples. The review verifies the exact version, existing tags, audit tag, SHA-256, SHA-512, SRI, and registry archive bytes. A durable receipt from that window can be used for a fresh prefix consumer check after a consumer failure. A process interruption or exhausted window preserves the observations for owner disposition. A journal lock prevents a recovery process from sampling while activation owns the same attempt.
 
 `verified-awaiting-owner` records a completed run correlation and verified registry and prefix evidence. The queue remains stopped. Review the journal and obtain an owner decision for any continuation. `unresolved` retains the failed stage and any evidence collected. The coordinator refuses to redispatch a manifest with an existing journal.
@@ -20,6 +22,12 @@ Registry readback has one journaled window per attempt, bounded to 15 minutes wi
 The publisher computes the final pre-write deadline from the earlier of the eight-minute window measured from the journaled dispatch time and the owner activation expiry. It reserves 180 seconds for a single npm process plus a 30-second shutdown margin. Queueing and runner setup consume that time. A process deadline also covers live custody reads, earlier package checks, OIDC claims, and toolchain verification. The worker checks the reserve again before it starts npm.
 
 The owning workflows need the `mode` and `dispatch_epoch` inputs and the updated worker before a future production approval. The Core review leaves publication disabled and preserves identity-probe mode.
+
+## Bounded Core recovery
+
+An explicit owner recovery approval can authorize one fresh Core attempt after a recorded failed custody check before npm. With the original private working directory, use `--recover-core APPROVAL_JSON`. Supply the usual interleaved activation fields plus a new activation ID and deadline, `approvalRef`, `failedRunId`, and `originalAttemptSHA256`. The coordinator checks the completed failed run and its pre-publish log, rechecks registry vacancy and protected workflow heads, and writes its recovery intent under `recoveries/<manifestSHA256>`. It preserves the original attempted run under `journals/<manifestSHA256>`. An existing recovery intent blocks another attempt. Later reconciliation and owner checkpoint commands use the recovery journal.
+
+The operator should retain the scoped vault lease until every dispatched worker is terminal or its bounded write window has closed. Then revoke the lease and verify removal of temporary environment secrets.
 
 ## Owner-attended XVibe checkpoint
 

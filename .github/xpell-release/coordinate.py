@@ -11,15 +11,20 @@ import shutil
 import subprocess
 import sys
 import time
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
-from release import APPROVER, NODE, NPM, REGISTRY, WORKFLOW, StopRelease, digest, packument, prewrite_deadline, readback, require, verify_archive
+from release import APPROVER, NODE, NPM, REGISTRY, WORKFLOW, StopRelease, digest, packument, prewrite_deadline, read, readback, require, verify_archive
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT = SCRIPT_DIR
 ACTOR_ID = 37808788
 OWNER_PACKAGE = "@xpell/vibe"
 OWNER_POSITION = 5
+CORE_PACKAGE = "@xpell/core"
+CORE_REPOSITORY = "xpell-ai/xpell-core"
+ACTIVE_RUN_STATES = {"requested", "queued", "waiting", "pending", "in_progress"}
+IDENTITY_GRACE_SECONDS = 45
+WORKFLOW_DISPLAY_NAME = "Publish a sealed Xpell package"
 ARCHIVE_FIELDS = ("package", "version", "filename", "bytes", "sha256", "sha512", "integrity")
 RECOVERY_ERRORS = (StopRelease, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError)
 
@@ -103,30 +108,83 @@ def gh(route, payload=None):
     return result
 
 
-def verify_run(attempt, run):
-    repository = attempt["repo"]
-    trusted_actor = (APPROVER, ACTOR_ID)
-    require(run["id"] > 0 and run["workflow_id"] == attempt["workflowId"] and
-            run["head_sha"] == attempt["head"] and run["head_branch"] == "main" and
-            run["event"] == "workflow_dispatch" and run["run_attempt"] == 1 and
-            all((run[key]["login"],run[key]["id"]) == trusted_actor for key in ("actor","triggering_actor")) and
-            run["path"].split("@")[0] == WORKFLOW and run["display_title"] == attempt["runTitle"] and
-            all(run[key]["id"] == attempt["repositoryId"] and run[key]["full_name"] == repository
-                for key in ("repository","head_repository")),
-            f"{repository} run identity differs from the approved dispatch")
-    created = datetime.fromisoformat(run["created_at"].replace("Z","+00:00")).timestamp()
-    require(int(attempt["inputs"]["dispatch_epoch"])-5 <= created <= int(attempt["inputs"]["deadline_epoch"]),
-            "correlated run was created outside the dispatch window")
+class PendingRunIdentity(StopRelease):
+    pass
+
+
+def identity_field(run, name):
+    value = run
+    for key in name.split("."):
+        if value is None:
+            return None
+        require(isinstance(value,dict), f"malformed workflow run identity field: {name}")
+        value = value.get(key)
+    return value
+
+
+def verify_run(attempt, run, *, allow_pending=False):
+    checks = {
+        "workflow_id":attempt["workflowId"], "head_sha":attempt["head"], "head_branch":"main",
+        "event":"workflow_dispatch", "run_attempt":1, "path":WORKFLOW, "display_title":attempt["runTitle"],
+        "actor.login":APPROVER, "actor.id":ACTOR_ID,
+        "triggering_actor.login":APPROVER, "triggering_actor.id":ACTOR_ID,
+        "repository.id":attempt["repositoryId"], "repository.full_name":attempt["repo"],
+        "head_repository.id":attempt["repositoryId"], "head_repository.full_name":attempt["repo"],
+    }
+    missing, different = [], []
+    status = run.get("status")
+    pending = allow_pending and isinstance(status,str) and status in ACTIVE_RUN_STATES
+    require(type(run.get("id")) is int and run["id"] > 0, "malformed workflow run ID")
+    for field, expected in checks.items():
+        value = identity_field(run,field)
+        if value is None:
+            missing.append(field)
+            continue
+        if field == "display_title" and pending and value == run.get("name") == WORKFLOW_DISPLAY_NAME:
+            missing.append(field)
+            continue
+        if field == "path" and isinstance(value,str):
+            value = value.split("@",1)[0]
+        if type(value) is not type(expected) or value != expected:
+            different.append(field)
+    created_at = run.get("created_at")
+    if created_at is None:
+        missing.append("created_at")
+    else:
+        try:
+            created = datetime.fromisoformat(created_at.replace("Z","+00:00"))
+            if created.utcoffset() is None:
+                raise ValueError
+        except (AttributeError, ValueError):
+            raise StopRelease("malformed workflow run identity field: created_at") from None
+        if not int(attempt["inputs"]["dispatch_epoch"])-5 <= created.timestamp() <= int(attempt["inputs"]["deadline_epoch"]):
+            different.append("created_at")
+    require(not different, "workflow run identity differs in: "+", ".join(different))
+    if missing:
+        message = "incomplete workflow run identity: "+", ".join(missing)
+        if pending:
+            raise PendingRunIdentity(message)
+        raise StopRelease(message)
 
 
 def await_run(attempt, run_id, deadline):
     route = f"repos/{attempt['repo']}/actions/runs/{run_id}"
+    identity_deadline = None
     while time.time() < deadline:
         run = gh(route)
-        require(run["id"] == run_id, "GitHub returned a different run ID")
-        verify_run(attempt, run)
-        if run["status"] == "completed":
+        require(run.get("id") == run_id, "GitHub returned a different run ID")
+        try:
+            verify_run(attempt, run, allow_pending=True)
+        except PendingRunIdentity as error:
+            if identity_deadline is None:
+                identity_deadline = min(deadline,time.time()+IDENTITY_GRACE_SECONDS)
+            require(time.time() < identity_deadline, str(error))
+            time.sleep(max(0,min(2,identity_deadline-time.time())))
+            continue
+        status = run.get("status")
+        if status == "completed":
             return run
+        require(isinstance(status,str) and status in ACTIVE_RUN_STATES, "malformed workflow run status")
         time.sleep(max(0,min(15,deadline-time.time())))
     raise StopRelease(f"{attempt['repo']} wait expired; reconcile the recorded run and registry before continuing")
 
@@ -285,12 +343,89 @@ def preflight_workers(config, index, approval, start=0):
     return identities
 
 
+def release_journal(config):
+    recovery = ROOT/"recoveries"/config["manifestSHA256"]
+    if recovery.exists():
+        require((recovery/"recovery.json").is_file(), "Core recovery intent is incomplete; preserve both journals")
+        return recovery
+    return ROOT/"journals"/config["manifestSHA256"]
+
+
+def core_prepublish_failure(attempt, item, expected_id):
+    require((item/"dispatch.json").is_file(), "Core recovery requires the recorded failed dispatch ID")
+    run = correlation_run(attempt,item)
+    require(run["id"] == expected_id and run["status"] == "completed" and run["conclusion"] == "failure",
+            "Core recovery requires the correlated completed failed run")
+
+    step = "Verify custody, identity, and registry state, then publish once"
+    jobs = gh(f"repos/{CORE_REPOSITORY}/actions/runs/{expected_id}/jobs")
+    publish_jobs = [job for job in jobs["jobs"] if job["name"] == "publish"]
+    require(jobs["total_count"] == len(jobs["jobs"]) and len(publish_jobs) == 1 and
+            publish_jobs[0]["status"] == "completed" and publish_jobs[0]["conclusion"] == "failure" and
+            any(s["name"] == step and s["conclusion"] == "failure" for s in publish_jobs[0]["steps"]),
+            "Core recovery requires the failed custody validation step")
+
+    command = ["gh","run","view",str(expected_id),"--repo",CORE_REPOSITORY,"--log-failed"]
+    log = subprocess.run(command,capture_output=True,text=True,timeout=40)
+    require(log.returncode == 0, "failed Core workflow log is unavailable")
+    lines = [line.split("\t",2)[-1] for line in log.stdout.splitlines() if line.startswith(f"publish\t{step}\t")]
+    require(any(line.endswith(" Release stopped (StopRelease): api.github.com returned HTTP 401") for line in lines) and
+            not any("Checking the final time reserve" in line for line in lines),
+            "failed Core log does not establish the custody error before npm invocation")
+    return run
+
+
+def recover_core(config, manifest, index, binding, approval):
+    require(all(row["matches"] for row in binding), "canonical GitHub repository mismatch; dispatch forbidden")
+    activation_approval(config,index,approval)
+    verify_owner_runtime()
+    worker, row = config["workers"][0], index["archives"][0]
+    require(owner_position(config,index) == OWNER_POSITION and row["package"] == CORE_PACKAGE and
+            worker["repository"] == CORE_REPOSITORY, "Core recovery belongs to the interleaved release only")
+    require(type(approval.get("failedRunId")) is int and approval["failedRunId"] > 0 and
+            isinstance(approval.get("approvalRef"),str) and bool(approval["approvalRef"].strip()),
+            "Core recovery needs an explicit owner disposition and failed run ID")
+    original = ROOT/"journals"/config["manifestSHA256"]
+    recovery = ROOT/"recoveries"/config["manifestSHA256"]
+    require(original.is_dir(), "Core recovery needs the original journal")
+    with journal_lock(original):
+        require(not recovery.exists(), "Core recovery journal already exists; no redispatch is permitted")
+        item = attempt_dir(original,0,row)
+        require(sorted(path.name for path in original.iterdir()) == [".lock", item.name] and
+                sorted(path.name for path in item.iterdir()) == ["attempt.json", "dispatch.json", "unresolved.json"],
+                "Core recovery requires only the original failed Core attempt")
+        original_bytes = (item/"attempt.json").read_bytes()
+        require(digest(original_bytes) == approval["originalAttemptSHA256"], "Core recovery original attempt has changed")
+        attempt = json.loads(original_bytes)
+        require(attempt["version"] == 1 and attempt["manifestSHA256"] == config["manifestSHA256"] and
+                (attempt["package"],attempt["repo"]) == (CORE_PACKAGE,CORE_REPOSITORY) and
+                attempt["inputs"]["mode"] == "publish" and attempt["inputs"]["vault_commit"] == approval["vaultCommit"] and
+                attempt["inputs"]["activation_id"] != approval["activationId"], "Core recovery does not match the original activation")
+        failed_run = core_prepublish_failure(attempt,item,approval["failedRunId"])
+        identities = preflight_workers(config,index,approval)
+        exact = REGISTRY+"/"+quote(CORE_PACKAGE,safe="@")+"/"+row["version"]
+        require(read(exact,"registry.npmjs.org",2_000_000,allow_missing=True) is None,
+                "Core exact version is already visible")
+        bounded_approval(config,approval)
+        recovery.mkdir(mode=0o700,parents=True,exist_ok=False)
+        sync_directory(recovery.parent.parent)
+        sync_directory(recovery.parent)
+        with journal_lock(recovery):
+            create_record(recovery/"recovery.json",{
+                "approval":approval, "failedRun":failed_run,
+                "originalActivationId":attempt["inputs"]["activation_id"],
+                "originalAttemptSHA256":digest(original_bytes),
+            })
+            return publish_cohort(config,manifest,index,approval,recovery,identities)
+
+
 def activate(config, manifest, index, binding, approval):
     require(all(row["matches"] for row in binding), "canonical GitHub repository mismatch; dispatch forbidden")
     activation_approval(config, index, approval)
     verify_owner_runtime()
     journal = ROOT/"journals"/config["manifestSHA256"]
-    require(not journal.exists(), "release journal already exists; no redispatch is permitted")
+    require(not journal.exists() and not (ROOT/"recoveries"/config["manifestSHA256"]).exists(),
+            "release journal already exists; no redispatch is permitted")
     identities = preflight_workers(config, index, approval)
     journal.mkdir(mode=0o700,parents=True,exist_ok=False)
     sync_directory(journal.parent.parent)
@@ -508,7 +643,7 @@ def continue_after_owner_step(config, manifest, index, journal, approval):
 
 
 def reconcile(config, manifest, index, package):
-    journal = ROOT/"journals"/config["manifestSHA256"]
+    journal = release_journal(config)
     require(journal.is_dir(), "no existing release journal to reconcile")
     with journal_lock(journal):
         return reconcile_attempt(config,manifest,index,package,journal)
@@ -562,6 +697,7 @@ def main():
     parser.add_argument("--work-dir",type=Path,default=SCRIPT_DIR,help="existing private release working directory")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--activate",type=Path,metavar="OWNER_APPROVAL_JSON")
+    mode.add_argument("--recover-core",type=Path,metavar="OWNER_RECOVERY_APPROVAL_JSON")
     mode.add_argument("--reconcile",metavar="PACKAGE")
     mode.add_argument("--authorize-owner-step",type=Path,metavar="OWNER_APPROVAL_JSON")
     mode.add_argument("--verify-owner-step",action="store_true")
@@ -573,6 +709,10 @@ def main():
         result = activate(config,manifest,index,binding,json.loads(args.activate.read_text()))
         if result is not None:
             print(json.dumps(result,indent=2))
+    elif args.recover_core:
+        result = recover_core(config,manifest,index,binding,json.loads(args.recover_core.read_text()))
+        if result is not None:
+            print(json.dumps(result,indent=2))
     elif args.reconcile:
         result = reconcile(config,manifest,index,args.reconcile)
         print(json.dumps(result,indent=2))
@@ -580,7 +720,7 @@ def main():
     elif args.authorize_owner_step or args.verify_owner_step or args.continue_after_owner_step:
         require(all(row["matches"] for row in binding), "canonical GitHub repository mismatch; owner step forbidden")
         verify_owner_runtime()
-        journal = ROOT/"journals"/config["manifestSHA256"]
+        journal = release_journal(config)
         require(journal.is_dir(), "no existing owner checkpoint journal")
         with journal_lock(journal):
             if args.authorize_owner_step:
