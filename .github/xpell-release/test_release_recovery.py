@@ -239,6 +239,25 @@ class RecoveryTests(unittest.TestCase):
                  self.assertRaisesRegex(release.StopRelease,"differs in: display_title"):
                 coordinate.verify_run(attempt,git_run(status=status,display_title=title,name=title),allow_pending=True)
 
+    def test_transient_status_read_retries_only_the_already_dispatched_run(self):
+        self.pending()
+        attempt = json.loads((self.item/"attempt.json").read_text())
+        with patch("coordinate.gh",side_effect=[coordinate.GitHubReadUnavailable(),git_run()]) as api, \
+             patch("coordinate.time.time",return_value=NOW), patch("coordinate.time.sleep"):
+            self.assertEqual(coordinate.await_run(attempt,170,NOW+600)["id"],170)
+        self.assertTrue(all(call.args[0].endswith("/runs/170") and len(call.args)==1 for call in api.call_args_list))
+        self.assertEqual(len(self.posts),1)
+
+    def test_unavailable_status_reads_stop_after_three_retries(self):
+        self.pending()
+        attempt = json.loads((self.item/"attempt.json").read_text())
+        with patch("coordinate.gh",side_effect=coordinate.GitHubReadUnavailable) as api, \
+             patch("coordinate.time.time",return_value=NOW), patch("coordinate.time.sleep"), \
+             self.assertRaises(coordinate.GitHubReadUnavailable):
+            coordinate.await_run(attempt,170,NOW+600)
+        self.assertEqual(api.call_count,4)
+        self.assertEqual(len(self.posts),1)
+
     def test_missing_fields_in_a_completed_run_fail_with_safe_diagnostics(self):
         self.pending()
         attempt = json.loads((self.item/"attempt.json").read_text())

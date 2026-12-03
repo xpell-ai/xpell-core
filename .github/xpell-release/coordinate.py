@@ -96,12 +96,23 @@ def invariant(manifest_path):
     return config, manifest, index, binding
 
 
+class GitHubReadUnavailable(StopRelease):
+    pass
+
+
 def gh(route, payload=None):
     command = ["gh","api",route,"-H","X-GitHub-Api-Version: 2026-03-10"]
     if payload is not None:
         command.extend(("-X","POST","--input","-"))
-    response = subprocess.run(command,text=True,input=json.dumps(payload) if payload is not None else None,
-                              capture_output=True,timeout=40)
+    try:
+        response = subprocess.run(command,text=True,input=json.dumps(payload) if payload is not None else None,
+                                  capture_output=True,timeout=40)
+    except subprocess.TimeoutExpired as error:
+        if payload is None:
+            raise GitHubReadUnavailable("GitHub run status read unavailable") from error
+        raise
+    if payload is None and response.returncode and re.search(r"\bHTTP (408|429|500|502|503|504)\b",response.stderr):
+        raise GitHubReadUnavailable("GitHub run status read unavailable")
     require(response.returncode == 0 and response.stdout, "GitHub response unavailable; do not repeat a dispatch")
     result = json.loads(response.stdout)
     require(isinstance(result, dict), "unexpected GitHub response shape")
@@ -170,8 +181,17 @@ def verify_run(attempt, run, *, allow_pending=False):
 def await_run(attempt, run_id, deadline):
     route = f"repos/{attempt['repo']}/actions/runs/{run_id}"
     identity_deadline = None
+    read_failures = 0
     while time.time() < deadline:
-        run = gh(route)
+        try:
+            run = gh(route)
+        except GitHubReadUnavailable:
+            read_failures += 1
+            if read_failures > 3:
+                raise
+            time.sleep(max(0,min(2,deadline-time.time())))
+            continue
+        read_failures = 0
         require(run.get("id") == run_id, "GitHub returned a different run ID")
         try:
             verify_run(attempt, run, allow_pending=True)
@@ -693,6 +713,77 @@ def resume_hosted_xvibe(config, manifest, index, journal, approval):
     return {"status":"verified-hosted-cohort", "checkpointSHA256":checkpoint_sha, "resultSHA256":result_sha}
 
 
+def continue_hosted_after_read_failure(config, manifest, index, journal, approval):
+    checkpoint_item, checkpoint_sha, checkpoint = owner_checkpoint(config,index,journal)
+    activation_approval(config,index,approval)
+    checkpoint_approval(config,approval,checkpoint_sha,checkpoint)
+    transition = checkpoint_item/"hosted-transition.json"
+    hosted_result = checkpoint_item/"hosted-result.json"
+    continuation = json.loads((checkpoint_item/"hosted-continuation.json").read_text())
+    six = json.loads(hosted_result.read_bytes())
+    require(approval == json.loads(transition.read_bytes()) and approval.get("continueOnVerifiedXVibe") is True and
+            continuation["approvalRef"] == approval["approvalRef"] and continuation["activationId"] == approval["activationId"] and
+            continuation["checkpointSHA256"] == six["checkpointSHA256"] == checkpoint_sha and
+            continuation["resultSHA256"] == digest(hosted_result.read_bytes()) and
+            continuation["condition"] == six["status"] == "verified-six-package-prefix" and
+            six["transitionSHA256"] == digest(transition.read_bytes()) and
+            all(six[key] == digest((checkpoint_item/name).read_bytes()) for key,name in (
+                ("attemptSHA256","attempt.json"),("runSHA256","run.json"),
+                ("receiptSHA256","registry-readback.json"),("prefixSHA256","prefix.json"))),
+            "original conditional hosted approval or verified XVibe result changed")
+
+    for position in range(OWNER_POSITION+1,len(index["archives"])):
+        row = index["archives"][position]
+        item = attempt_dir(journal,position,row)
+        if not (item/"prefix.json").is_file():
+            break
+    else:
+        raise StopRelease("hosted batch already has a complete verified prefix")
+    require((item/"dispatch.json").is_file() and not (item/"run.json").exists(),
+            "continuation requires the recorded dispatch and an interrupted status read")
+    unresolved = json.loads((item/"unresolved.json").read_text())
+    require(unresolved["status"] == "unresolved" and unresolved["reason"] in (
+        "GitHub response unavailable; do not repeat a dispatch","GitHub run status read unavailable"),
+        "the hosted batch did not stop at a recoverable status read")
+    attempt = json.loads((item/"attempt.json").read_text())
+    worker = config["workers"][position]
+    repo = worker["repository"]
+    require(attempt["package"] == row["package"] and attempt["repo"] == repo and
+            attempt["manifestSHA256"] == config["manifestSHA256"] and attempt["head"] == approval["workflowHeads"][repo] and
+            attempt["inputs"]["activation_id"] == approval["activationId"] and attempt["inputs"]["vault_commit"] == approval["vaultCommit"],
+            "the stopped hosted attempt differs from the approved batch")
+
+    review = item/"reconciliation"
+    review_result = json.loads((review/"result.json").read_text())
+    run = json.loads((review/"run.json").read_text())
+    prefix = json.loads((review/"prefix.json").read_text())
+    require(review_result == {"package":row["package"],"status":"verified-awaiting-owner","errors":[]} and
+            run["status"] == "completed" and run["conclusion"] == "success" and run == correlation_run(attempt,item) and
+            prefix["packages"] == position+1 and prefix["verifiedFiles"] > 0 and
+            prefix["lockSHA256"] == digest((review/"consumer/package-lock.json").read_bytes()),
+            "the correlated hosted attempt has no verified successful reconciliation")
+    observed = checked_prefix(index,journal,position)
+    observed[row["package"]] = checked_receipt(item,row,index["auditTag"])
+    live_prefix(index,observed)
+    start = position+1
+    check_vacant_suffix(index,journal,start)
+    identities = preflight_workers(config,index,approval,start)
+    bounded_approval(config,approval)
+    create_record(review/"batch-continuation.json",{
+        "approvalRef":approval["approvalRef"], "activationId":approval["activationId"],
+        "checkpointSHA256":checkpoint_sha, "xvibeResultSHA256":continuation["resultSHA256"],
+        "runId":run["id"], "reconciliationSHA256":digest((review/"result.json").read_bytes()),
+        "runSHA256":digest((review/"run.json").read_bytes()),
+        "prefixSHA256":digest((review/"prefix.json").read_bytes()),
+        "receiptSHA256":digest((item/"registry-readback.json").read_bytes()),
+    })
+    create_record(item/"run.json",run)
+    create_record(item/"prefix.json",prefix)
+    publish_cohort(config,manifest,index,approval,journal,identities,start=start,observed=observed)
+    return {"status":"verified-hosted-cohort","checkpointSHA256":checkpoint_sha,
+            "resultSHA256":continuation["resultSHA256"]}
+
+
 def reconcile(config, manifest, index, package):
     journal = release_journal(config)
     require(journal.is_dir(), "no existing release journal to reconcile")
@@ -755,6 +846,7 @@ def main():
     mode.add_argument("--verify-owner-step",action="store_true")
     mode.add_argument("--continue-after-owner-step",type=Path,metavar="OWNER_APPROVAL_JSON")
     mode.add_argument("--resume-hosted-xvibe",type=Path,metavar="OWNER_TRANSITION_APPROVAL_JSON")
+    mode.add_argument("--continue-hosted-batch",type=Path,metavar="ORIGINAL_TRANSITION_APPROVAL_JSON")
     args = parser.parse_args()
     ROOT = args.work_dir.resolve()
     config,manifest,index,binding = invariant(args.manifest)
@@ -770,7 +862,7 @@ def main():
         result = reconcile(config,manifest,index,args.reconcile)
         print(json.dumps(result,indent=2))
         require(result["status"] != "unresolved", "reconciliation requires owner disposition")
-    elif args.authorize_owner_step or args.verify_owner_step or args.continue_after_owner_step or args.resume_hosted_xvibe:
+    elif args.authorize_owner_step or args.verify_owner_step or args.continue_after_owner_step or args.resume_hosted_xvibe or args.continue_hosted_batch:
         require(all(row["matches"] for row in binding), "canonical GitHub repository mismatch; owner step forbidden")
         verify_owner_runtime()
         journal = release_journal(config)
@@ -783,9 +875,12 @@ def main():
             elif args.continue_after_owner_step:
                 approval = json.loads(args.continue_after_owner_step.read_text())
                 result = continue_after_owner_step(config,manifest,index,journal,approval)
-            else:
+            elif args.resume_hosted_xvibe:
                 approval = json.loads(args.resume_hosted_xvibe.read_text())
                 result = resume_hosted_xvibe(config,manifest,index,journal,approval)
+            else:
+                approval = json.loads(args.continue_hosted_batch.read_text())
+                result = continue_hosted_after_read_failure(config,manifest,index,journal,approval)
         if result is not None:
             print(json.dumps(result,indent=2))
             require(result["status"] != "unresolved", "owner verification requires owner disposition")
