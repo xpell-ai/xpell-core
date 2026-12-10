@@ -72,3 +72,28 @@ test('a synchronous first-frame failure releases its Core run', async () => {
   assert.throws(() => engine.start({}), /injected frame failure/);
   assert.equal(engine.isRunning(), false);
 });
+
+test('a run scheduler is cancelled and the constructor scheduler resumes on restart', () => {
+  const { engine, pending, cancellations } = manualEngine();
+  const owner = {};
+  let callback;
+  let cancelled = 0;
+  const override = cb => { callback = cb; };
+  override._cancel = () => { cancelled++; };
+
+  assert.equal(engine.start(owner, override), true);
+  assert.equal(engine.start(owner), false);
+  assert.equal(pending.length, 0);
+  callback();
+  assert.equal(engine._frame_number, 2);
+  assert.equal(engine.stop(owner), true);
+  assert.equal(cancelled, 1);
+  assert.equal(cancellations(), 0);
+
+  assert.equal(engine.start(owner), true);
+  callback();
+  assert.equal(engine._frame_number, 3);
+  assert.equal(pending.length, 1);
+  assert.equal(engine.stop(owner), true);
+  assert.equal(cancellations(), 1);
+});
