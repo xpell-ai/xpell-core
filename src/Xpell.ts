@@ -72,7 +72,8 @@ export class XpellEngine {
     private _fps_calc: FPSCalc
 
     private _modules: { [name: string]: any } = {}
-    private _schedule_frame: XFrameScheduler;
+    private readonly _schedule_frame: XFrameScheduler;
+    private _run_scheduler?: XFrameScheduler;
     private _running = false;
     private _stopped = false;
     private _run_owner?: object;
@@ -279,7 +280,7 @@ export class XpellEngine {
 
         if (!this._running || generation !== this._run_generation) return;
         this._frame_pending = true;
-        this._schedule_frame(() => {
+        (this._run_scheduler ?? this._schedule_frame)(() => {
             if (!this._running || generation !== this._run_generation) return;
             this._frame_pending = false;
             this.onFrame();
@@ -301,12 +302,13 @@ export class XpellEngine {
     /** Whether this engine currently owns an active frame run. */
     isRunning(): boolean { return this._running; }
 
-    /** Acquire one frame run. Repeated starts never create a second loop. */
-    start(owner?: object): boolean {
+    /** Acquire one frame run with an optional scheduler override for that run only. */
+    start(owner?: object, scheduler?: XFrameScheduler): boolean {
         if (this._running) return false;
         this._running = true;
         this._stopped = false;
         this._run_owner = owner;
+        this._run_scheduler = scheduler;
         this._run_generation++;
         try {
             _xlog.log("Loading Xpell core modules...[xd, xem]")
@@ -326,7 +328,9 @@ export class XpellEngine {
         this._run_owner = undefined;
         this._run_generation++;
         this._frame_pending = false;
-        this._schedule_frame._cancel?.();
+        const scheduler = this._run_scheduler ?? this._schedule_frame;
+        this._run_scheduler = undefined;
+        scheduler._cancel?.();
         return true;
     }
 
